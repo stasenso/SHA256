@@ -1,11 +1,7 @@
 .386
-
 .MODEL FLAT,STDCALL
-
 OPTION CASEMAP:NONE
-
 WinMain PROTO :DWORD,:DWORD,:DWORD,:DWORD
-
 Include SDI.inc
 
 .CODE
@@ -16,12 +12,10 @@ Start:
 	MOV CommandLine, EAX
 	Invoke WinMain, hInstance, NULL, CommandLine, SW_SHOWDEFAULT
 	Invoke ExitProcess,EAX
-	
 WinMain Proc hInst:HINSTANCE,hPrevInst:HINSTANCE,CmdLine:LPSTR,CmdShow:DWORD
 Local wc:WNDCLASSEX
 Local msg:MSG
 Local hwnd:HWND
-
 	MOV wc.cbSize, SizeOf WNDCLASSEX
 	MOV wc.style, CS_HREDRAW or CS_VREDRAW
 	MOV wc.lpfnWndProc, Offset WndProc
