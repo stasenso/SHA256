@@ -1,3 +1,5 @@
 .vscode/tasks.json
 main.obj
 main.exe
+sha-256.obj
+.vscode/tasks.json.etalon
