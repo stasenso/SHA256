@@ -3,3 +3,4 @@ main.obj
 main.exe
 sha-256.obj
 .vscode/tasks.json.etalon
+sha-256.dll
