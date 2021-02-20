@@ -72,7 +72,7 @@ WndProc Proc hWnd:HWND, uMsg:UINT, wParam:WPARAM, lParam:LPARAM
 			.IF ax==ButtonID 	;Если нажата кнопка, то
 				shr eax,16		;сдвигаем EAX на 4 бита вправо, чтобы поместить в AX значение верхнего слова wParam
 				.IF ax==BN_CLICKED
-                       invoke MessageBoxExW, hWnd, ADDR ButtonText, ADDR ButtonText,MB_OK,MAKELANGID(LANG_NEUTRAL,SUBLANG_SYS_DEFAULT)
+                       invoke sha256, addr ButtonClassName, addr ButtonText, addr ButtonText
                 .ENDIF
 			.EndIf
 		.ENDIF	
