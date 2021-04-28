@@ -4,3 +4,6 @@ main.exe
 sha-256.obj
 .vscode/tasks.json.etalon
 sha-256.dll
+sha-256.lib
+sha-256.exp
+
