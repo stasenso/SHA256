@@ -6,5 +6,9 @@ sha-256.obj
 sha-256.dll
 sha-256.lib
 sha-256.exp
+tmp_smoke_sha/*
+tmp_verify_sha/*
+*.h
+*.tmp
+*.c
 
-sha-256.dll
