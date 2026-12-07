@@ -25,6 +25,11 @@ roundConstants DWORD 0428a2f98h,071374491h,0b5c0fbcfh,0e9b5dba5h ; K[0..63] по
                DWORD 0748f82eeh,078a5636fh,084c87814h,08cc70208h
                DWORD 090befffah,0a4506cebh,0bef9a3f7h,0c67178f2h
 
+IFDEF SHA256_USE_SHA_NI
+align 16
+shaNiByteShuffle BYTE 3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12
+ENDIF
+
 ; Входной вектор содержит 16 байт сообщения в исходном порядке.
 ; Чтобы получить четыре числовых слова SHA-256, меняем порядок байтов внутри каждого DWORD.
 SwapWordBytes MACRO words
@@ -167,11 +172,67 @@ Rounds4 MACRO words,first
     ShaRound (first+3)
 ENDM
 
+; Экспериментальная сборка /DSHA256_USE_SHA_NI требует SHA, SSSE3, SSE4.1 и AVX.
+; XMM1 и XMM2 хранят состояние ABEF и CDGH. XMM0 передаёт W + K в SHA256RNDS2.
+; Окно расписания занимает XMM3–XMM5 и два 64-битных регистра общего назначения.
+IFDEF SHA256_USE_SHA_NI
+ShaNiRounds4 MACRO words,first
+    IFDIF <words>,<xmm0>
+        movdqa xmm0,words
+    ENDIF
+    paddd xmm0,XMMWORD PTR [roundConstants+first*4] ; Одновременно прибавляем четыре K[t] к четырём W[t].
+    sha256rnds2 xmm2,xmm1,xmm0                      ; CDGH превращается в ABEF, прежнее ABEF — в CDGH.
+    pshufd xmm0,xmm0,0eh                          ; Выставляем следующую пару сумм в младшие DWORD.
+    sha256rnds2 xmm1,xmm2,xmm0                      ; После двух инструкций роли регистров снова исходные.
+ENDM
+
+ShaNiExpandRounds4 MACRO oldest,later,newest,parkLow,parkHigh,nextLow,nextHigh,first
+    movq xmm0,parkLow
+    pinsrq xmm0,parkHigh,1                          ; Восстанавливаем W[t-12..t-9] из пары GPR.
+    sha256msg1 oldest,xmm0                          ; Складываем W[i-16] и σ0(W[i-15]).
+    IF first NE 60
+        movq nextLow,later
+        pextrq nextHigh,later,1                     ; Следующая вторая группа переезжает в другую пару GPR.
+    ENDIF
+    vpalignr later,newest,later,4                    ; Берём W[t-7..t-4], сохраняя исходную группу в XMM0.
+    paddd oldest,later
+    sha256msg2 oldest,newest                        ; Добавляем σ1(W[i-2]) к четырём новым словам.
+    IF first NE 60
+        movdqa later,xmm0                           ; Прежняя вторая группа становится самой старой.
+    ENDIF
+    ShaNiRounds4 oldest,first
+ENDM
+ENDIF
+
+; Имена обозначают пару слов без учёта их порядка внутри MMX.
+; SHA-NI хранит пары в раскладке FE, BA, HG, DC, младшим DWORD вперёд.
+IFDEF SHA256_USE_SHA_NI
+stateAB TEXTEQU <mm5>
+stateCD TEXTEQU <mm7>
+stateEF TEXTEQU <mm4>
+stateGH TEXTEQU <mm6>
+ELSE
+stateAB TEXTEQU <mm4>
+stateCD TEXTEQU <mm5>
+stateEF TEXTEQU <mm6>
+stateGH TEXTEQU <mm7>
+ENDIF
+
+SwapStatePairHalves MACRO
+    IFDEF SHA256_USE_SHA_NI
+        pshufw mm4,mm4,4eh        ; Маска [2,3,0,1] меняет местами два DWORD в каждом MMX.
+        pshufw mm5,mm5,4eh
+        pshufw mm6,mm6,4eh
+        pshufw mm7,mm7,4eh
+    ENDIF
+ENDM
+
 LoadHashState MACRO context
-    movq mm4,QWORD PTR [context]
-    movq mm5,QWORD PTR [context+8]
-    movq mm6,QWORD PTR [context+16]
-    movq mm7,QWORD PTR [context+24]
+    movq stateAB,QWORD PTR [context]
+    movq stateCD,QWORD PTR [context+8]
+    movq stateEF,QWORD PTR [context+16]
+    movq stateGH,QWORD PTR [context+24]
+    SwapStatePairHalves          ; Переводим состояние в раскладку SHA-NI один раз за вызов.
 ENDM
 
 LoadBlock MACRO address
@@ -370,6 +431,55 @@ NextBlock:
     movq mm1,r8
 
 CompressBlock:
+IFDEF SHA256_USE_SHA_NI
+    pshufb xmm0,XMMWORD PTR [shaNiByteShuffle]
+    pshufb xmm1,XMMWORD PTR [shaNiByteShuffle]
+    pshufb xmm2,XMMWORD PTR [shaNiByteShuffle]
+    pshufb xmm3,XMMWORD PTR [shaNiByteShuffle]
+    movq r8,xmm1
+    pextrq r9,xmm1,1             ; Храним W[4..7] в двух GPR, чтобы освободить XMM для состояния.
+    movdqa xmm5,xmm3
+    movdqa xmm4,xmm2
+    movdqa xmm3,xmm0             ; Окно W[0..15]: XMM3, пара R8:R9, XMM4, XMM5.
+
+    movq2dq xmm1,stateEF
+    movq2dq xmm0,stateAB
+    punpcklqdq xmm1,xmm0         ; XMM1 от младшего слова: f, e, b, a.
+    movq2dq xmm2,stateGH
+    movq2dq xmm0,stateCD
+    punpcklqdq xmm2,xmm0         ; XMM2 от младшего слова: h, g, d, c.
+
+    ShaNiRounds4 xmm3,0
+    movq xmm0,r8
+    pinsrq xmm0,r9,1
+    ShaNiRounds4 xmm0,4
+    ShaNiRounds4 xmm4,8
+    ShaNiRounds4 xmm5,12
+
+    roundBase = 16
+    REPT 2                       ; Шесть шагов возвращают исходные роли трёх XMM и двух пар GPR.
+        ShaNiExpandRounds4 xmm3,xmm4,xmm5,r8,r9,r10,r11,roundBase
+        ShaNiExpandRounds4 xmm4,xmm5,xmm3,r10,r11,r8,r9,(roundBase+4)
+        ShaNiExpandRounds4 xmm5,xmm3,xmm4,r8,r9,r10,r11,(roundBase+8)
+        ShaNiExpandRounds4 xmm3,xmm4,xmm5,r10,r11,r8,r9,(roundBase+12)
+        ShaNiExpandRounds4 xmm4,xmm5,xmm3,r8,r9,r10,r11,(roundBase+16)
+        ShaNiExpandRounds4 xmm5,xmm3,xmm4,r10,r11,r8,r9,(roundBase+20)
+        roundBase = roundBase + 24
+    ENDM
+
+    movq rax,mm0                 ; MM0 временно принимает пару слов для сложения с исходным состоянием.
+    movdq2q mm0,xmm1
+    paddd stateEF,mm0            ; Сначала прибавляем пары FE и HG из младших половин XMM.
+    movdq2q mm0,xmm2
+    paddd stateGH,mm0
+    psrldq xmm1,8
+    psrldq xmm2,8
+    movdq2q mm0,xmm1
+    paddd stateAB,mm0            ; Затем прибавляем пары BA и DC из старших половин.
+    movdq2q mm0,xmm2
+    paddd stateCD,mm0
+    movq mm0,rax
+ELSE
     SwapWordBytes xmm0           ; У обычных и финальных блоков здесь один и тот же байтовый формат.
     SwapWordBytes xmm1
     SwapWordBytes xmm2
@@ -407,6 +517,7 @@ CompressBlock:
     movq mm0,r11
     paddd mm7,mm0
     movq mm0,rax                 ; Восстанавливаем указатель. MM4–MM7 уже содержат вход следующего блока.
+ENDIF
     jmp NextBlock                ; Переход на следующий блок после всех 64 развёрнутых раундов.
 
 HandleTail::
@@ -513,10 +624,11 @@ InsertLength:
 
 WriteState:
     movq rcx,mm2
-    movq QWORD PTR [rcx],mm4      ; После всех полных блоков сохраняем рабочее состояние в контекст.
-    movq QWORD PTR [rcx+8],mm5
-    movq QWORD PTR [rcx+16],mm6
-    movq QWORD PTR [rcx+24],mm7
+    SwapStatePairHalves          ; Возвращаем порядок DWORD, ожидаемый контекстом.
+    movq QWORD PTR [rcx],stateAB  ; После всех полных блоков сохраняем рабочее состояние в контекст.
+    movq QWORD PTR [rcx+8],stateCD
+    movq QWORD PTR [rcx+16],stateEF
+    movq QWORD PTR [rcx+24],stateGH
     movq r8,mm1
     test r8,r8
     jz ReturnFromCompression
@@ -526,11 +638,12 @@ WriteState:
     jmp ReturnFromCompression
 
 WriteDigest:
-    movq2dq xmm0,mm4
-    movq2dq xmm1,mm5
+    SwapStatePairHalves          ; Перед сериализацией восстанавливаем обычный порядок слов.
+    movq2dq xmm0,stateAB
+    movq2dq xmm1,stateCD
     punpcklqdq xmm0,xmm1         ; Собираем первые четыре слова хэша в XMM0.
-    movq2dq xmm1,mm6
-    movq2dq xmm2,mm7
+    movq2dq xmm1,stateEF
+    movq2dq xmm2,stateGH
     punpcklqdq xmm1,xmm2         ; Остальные четыре слова в XMM1.
     SwapWordBytes xmm0           ; Канонический SHA-256 хранит старший байт каждого слова первым.
     SwapWordBytes xmm1
