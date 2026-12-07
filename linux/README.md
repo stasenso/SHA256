@@ -39,6 +39,8 @@ sudo apt install nasm binutils make python3 build-essential
 
 `make test` проверяет программную сборку. `make test-sha-ni` запускает ту же проверку на машине, отвечающей требованиям SHA-NI. Тесты сверяют хэши с `hashlib`, проверяют аргументы и System V ABI и проверяют ELF-файл на лишние экспорты, зависимости и обращения к стеку из кода библиотеки.
 
+Обе команды создают тестовую библиотеку `libsha256-abi.so` рядом с `libsha256.so` выбранной сборки. Её обёртка `ProbeAbi` вызывает функции SHA-256 и сверяет сохраняемые регистры и состояние процессора. Для подключения приложения используйте `sha-256.h` и `libsha256.so`.
+
 ## EN
 
 A streaming SHA-256 library for Linux x86-64. The NASM core uses the System V AMD64 ABI. The public header and the `Sha256Init`, `Sha256Update`, and `Sha256Final` C API match the Windows version. The linker produces `libsha256.so` as an ELF shared library with no dynamic dependencies.
@@ -75,6 +77,8 @@ The shared documentation covers chunking, context ownership, and digest encoding
 ### Tests
 
 `make test` checks the software build. `make test-sha-ni` runs the same checks on a system that supports the SHA-NI build. Both verify digests against `hashlib`, exercise argument checks and the System V ABI, and inspect the ELF library for extra exports, dependencies, and stack accesses.
+
+Both commands build the test library `libsha256-abi.so` beside the selected `libsha256.so`. Its `ProbeAbi` wrapper calls the SHA-256 functions and checks callee-saved registers and processor state. Use `sha-256.h` and `libsha256.so` in your application.
 
 ## C example
 
