@@ -1,182 +1,115 @@
-EXTERN Sha256Init:PROC
-EXTERN Sha256Update:PROC
-EXTERN Sha256Final:PROC
+bits 64
+default rel
 
-.const
-abc BYTE "abc"                   ; Короткий вход проверяет сохранение хвоста без сжатия.
-fullBlock BYTE 64 DUP (61h)       ; Полный блок задействует ядро из Update.
+global ProbeAbi:function
+extern Sha256Init
+extern Sha256Update
+extern Sha256Final
 
-SaveRegister MACRO reg
-    push reg
-    .pushreg reg                 ; Запись для раскрутки стека соответствует только что выполненному PUSH.
-ENDM
+section .rodata
+abc: db "abc"
+fullBlock: times 64 db 61h
 
-SaveXmm MACRO reg,slot
-    movdqa [rsp+slot],reg
-    .savexmm128 reg,slot        ; Описываем, где лежат исходные 128 бит регистра.
-ENDM
+%macro CheckRegister 2
+    mov rcx,%2
+    cmp %1,rcx
+    jne .badRegister
+%endmacro
 
-SeedXmm MACRO reg,value
-    mov eax,value
-    movd reg,eax
-    pshufd reg,reg,0             ; Копируем младший DWORD во все четыре позиции XMM.
-ENDM
+section .text
 
-CheckRegister MACRO reg,value
-    mov rdx,value
-    cmp reg,rdx                  ; Сравниваем все 64 бита, включая старшую половину.
-    jne BadRegister
-ENDM
-
-CheckXmm MACRO reg,value
-    SeedXmm xmm0,value          ; Собираем ожидаемый вектор в volatile-регистре.
-    pcmpeqb xmm0,reg            ; Совпавший байт даёт FFh, несовпавший — 00h.
-    pmovmskb eax,xmm0           ; Старший бит каждого из 16 байт становится одним битом маски.
-    cmp eax,0ffffh               ; Все 16 бит должны быть единицами.
-    jne BadXmm
-ENDM
-
-.code
-; ProbeAbi — тестовая обёртка. Сохраняет регистры своего вызывающего кода,
-; подставляет контрольные значения, вызывает проверяемую процедуру и сверяет
-; значения сразу после возврата. Затем восстанавливает исходные регистры.
-; RCX — контекст, R8 — буфер дайджеста для Final. EDX выбирает режим:
+; Тестовая обёртка System V AMD64. RDI — контекст, ESI выбирает вызов,
+; RDX — выходной буфер для Final. Проверяем GPR, DF, x87 и управляющие биты MXCSR.
 ; 0 — Init, 1 — Update с abc, 2 — Final, 3 — Update с NULL, 4 — Update с полным блоком.
-; EAX: 0 — проверка прошла, 1 — изменён GPR, 2 — изменён XMM, 3 — проблема с x87.
-;
-; Стек после пролога: 0–31 — shadow space для вызова DLL,
-; 40–43 — слово управления x87 до и после вызова, 48–55 — результат инструкции x87,
-; 64–223 — сохранённые XMM6–XMM15. Слоты XMM выровнены на 16 байт.
-ProbeAbi PROC FRAME
-    SaveRegister rbx
-    SaveRegister rbp
-    SaveRegister rdi
-    SaveRegister rsi
-    SaveRegister r12
-    SaveRegister r13
-    SaveRegister r14
-    SaveRegister r15
-    sub rsp,232                  ; После восьми PUSH это даёт выравнивание RSP на 16 байт перед CALL.
-    .allocstack 232
-    SaveXmm xmm6,64
-    SaveXmm xmm7,80
-    SaveXmm xmm8,96
-    SaveXmm xmm9,112
-    SaveXmm xmm10,128
-    SaveXmm xmm11,144
-    SaveXmm xmm12,160
-    SaveXmm xmm13,176
-    SaveXmm xmm14,192
-    SaveXmm xmm15,208
-    .endprolog                   ; Дальше можно менять сохранённые регистры для теста.
+ProbeAbi:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp,24                   ; После шести PUSH выравниваем стек на 16 байт перед CALL.
 
-    fnstcw WORD PTR [rsp+40]     ; Снимаем исходное управляющее слово x87, включая режим округления.
-    mov rbx,010000000001h        ; У каждого GPR свой шаблон с ненулевой старшей половиной.
+    fnstcw [rsp]
+    stmxcsr [rsp+4]
+    mov rbx,010000000001h
     mov rbp,020000000002h
-    mov rdi,030000000003h
-    mov rsi,040000000004h
-    mov r12,050000000005h
-    mov r13,060000000006h
-    mov r14,070000000007h
-    mov r15,080000000008h
-    SeedXmm xmm6,6              ; Разные шаблоны XMM позволяют заметить и подмену одного регистра другим.
-    SeedXmm xmm7,7
-    SeedXmm xmm8,8
-    SeedXmm xmm9,9
-    SeedXmm xmm10,10
-    SeedXmm xmm11,11
-    SeedXmm xmm12,12
-    SeedXmm xmm13,13
-    SeedXmm xmm14,14
-    SeedXmm xmm15,15
+    mov r12,030000000003h
+    mov r13,040000000004h
+    mov r14,050000000005h
+    mov r15,060000000006h
 
-    test edx,edx
-    jz CheckInit
-    cmp edx,2
-    je CheckFinal
-    cmp edx,4
-    je CheckFullBlock
-    cmp edx,3
-    mov r8d,3                    ; Для двух оставшихся режимов длина фрагмента равна трём.
-    lea rdx,abc
-    jne CheckUpdate
-    xor edx,edx                  ; NULL при ненулевой длине проверяет ранний выход.
-    jmp CheckUpdate
-CheckFullBlock:
-    lea rdx,fullBlock
-    mov r8d,64
-CheckUpdate:
-    call Sha256Update
-    jmp CheckState
-CheckFinal:
-    mov rdx,r8                   ; Переносим адрес буфера дайджеста во второй аргумент Final.
-    call Sha256Final
-    jmp CheckState
-CheckInit:
-    call Sha256Init               ; Адрес состояния уже в RCX, других аргументов у процедуры нет.
+    test esi,esi
+    jz .init
+    cmp esi,2
+    je .final
+    cmp esi,4
+    je .fullBlock
+    cmp esi,3
+    lea rsi,[abc]
+    mov edx,3
+    jne .update
+    xor esi,esi
+    jmp .update
+.fullBlock:
+    lea rsi,[fullBlock]
+    mov edx,64
+.update:
+    call Sha256Update wrt ..plt
+    jmp .checkState
+.final:
+    mov rsi,rdx
+    call Sha256Final wrt ..plt
+    jmp .checkState
+.init:
+    call Sha256Init wrt ..plt
 
-CheckState:
-    CheckRegister rbx,010000000001h ; Проверяем именно те регистры, которые Windows x64 требует сохранять.
+.checkState:
+    CheckRegister rbx,010000000001h
     CheckRegister rbp,020000000002h
-    CheckRegister rdi,030000000003h
-    CheckRegister rsi,040000000004h
-    CheckRegister r12,050000000005h
-    CheckRegister r13,060000000006h
-    CheckRegister r14,070000000007h
-    CheckRegister r15,080000000008h
-    CheckXmm xmm6,6
-    CheckXmm xmm7,7
-    CheckXmm xmm8,8
-    CheckXmm xmm9,9
-    CheckXmm xmm10,10
-    CheckXmm xmm11,11
-    CheckXmm xmm12,12
-    CheckXmm xmm13,13
-    CheckXmm xmm14,14
-    CheckXmm xmm15,15
+    CheckRegister r12,030000000003h
+    CheckRegister r13,040000000004h
+    CheckRegister r14,050000000005h
+    CheckRegister r15,060000000006h
+    pushfq
+    pop rcx
+    test ecx,400h                ; DF должен быть сброшен после вызова.
+    jnz .badRegister
 
-    fnstcw WORD PTR [rsp+42]     ; Сравниваем управляющее слово x87 до и после вызова.
-    mov ax,WORD PTR [rsp+40]
-    cmp ax,WORD PTR [rsp+42]
-    jne BadFpu
-    fld1                         ; Практическая проверка x87: после MMX должен быть доступен слот стека x87.
-    fstp QWORD PTR [rsp+48]       ; Сохраняем 1.0 как double и одновременно снимаем его со стека x87.
-    mov rdx,03ff0000000000000h    ; Точное битовое представление double со значением 1.0.
-    cmp QWORD PTR [rsp+48],rdx
-    jne BadFpu
+    fnstcw [rsp+2]
+    mov ax,[rsp]
+    cmp ax,[rsp+2]
+    jne .badFpu
+    stmxcsr [rsp+8]
+    mov eax,[rsp+4]
+    xor eax,[rsp+8]
+    test eax,0ffc0h              ; Биты управления MXCSR должны совпасть. Флаги состояния могут меняться.
+    jnz .badFpu
+    fld1
+    fstp qword [rsp+16]          ; После EMMS стек x87 должен принимать обычные операции.
+    mov rcx,03ff0000000000000h
+    cmp [rsp+16],rcx
+    jne .badFpu
     xor eax,eax
-    jmp RestoreRegisters
-BadRegister:
+    jmp .restore
+.badRegister:
     mov eax,1
-    jmp RestoreRegisters
-BadXmm:
+    jmp .restore
+.badFpu:
     mov eax,2
-    jmp RestoreRegisters
-BadFpu:
-    mov eax,3
-RestoreRegisters:
-    emms                         ; Приводим теги x87 в порядок и на ветке, где тест обнаружил проблему.
-    fnclex                       ; Очищаем флаги исключений, которые могла оставить проверка x87.
-    fldcw WORD PTR [rsp+40]       ; Восстанавливаем управляющее слово вызывающего кода.
-    movdqa xmm6,[rsp+64]
-    movdqa xmm7,[rsp+80]
-    movdqa xmm8,[rsp+96]
-    movdqa xmm9,[rsp+112]
-    movdqa xmm10,[rsp+128]
-    movdqa xmm11,[rsp+144]
-    movdqa xmm12,[rsp+160]
-    movdqa xmm13,[rsp+176]
-    movdqa xmm14,[rsp+192]
-    movdqa xmm15,[rsp+208]
-    add rsp,232                  ; Освобождаем локальную область и снимаем GPR в обратном порядке.
+.restore:
+    cld
+    emms
+    fnclex
+    fldcw [rsp]
+    ldmxcsr [rsp+4]
+    add rsp,24
     pop r15
     pop r14
     pop r13
     pop r12
-    pop rsi
-    pop rdi
     pop rbp
     pop rbx
     ret
-ProbeAbi ENDP
-END
+
+section .note.GNU-stack noalloc noexec nowrite progbits
