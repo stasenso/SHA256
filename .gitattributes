@@ -1,0 +1,6 @@
+* text=auto
+*.cmd text eol=crlf
+*.md text eol=lf
+/Makefile text eol=lf
+/linux/** text=auto eol=lf
+/tests/*.txt text eol=lf

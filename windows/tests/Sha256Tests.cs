@@ -1,14 +1,14 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Text;
 
 static class Sha256Tests
 {
     const int ContextSize = 104;
     const int DigestSize = 32;
-    const string EmptyDigest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-    const string AbcDigest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    static int hashChecks;
 
     [DllImport("sha-256.dll", ExactSpelling = true)]
     static extern int Sha256Init([In, Out] byte[] context);
@@ -59,9 +59,34 @@ static class Sha256Tests
         string actual = Hex(digest);
         Check(actual == expected, "Hash mismatch for length " + input.Length +
             " and segment size " + segmentSize + ". Expected " + expected + ", got " + actual);
+        ++hashChecks;
     }
 
-    static void CheckAbi(SHA256 reference)
+    static Dictionary<string, string> CheckVectors(string path)
+    {
+        var digests = new Dictionary<string, string>();
+        foreach (string line in File.ReadLines(path))
+        {
+            string entry = line.Trim();
+            if (entry.Length == 0 || entry.StartsWith("#", StringComparison.Ordinal))
+                continue;
+
+            var fields = entry.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            Check(fields.Length == 3 && fields[2].Length == DigestSize * 2, "Invalid vector entry");
+            string inputHex = fields[1] == "-" ? "" : fields[1];
+            Check(inputHex.Length % 2 == 0, "Invalid input hex in vector " + fields[0]);
+            var input = new byte[inputHex.Length / 2];
+            for (int i = 0; i < input.Length; ++i)
+                input[i] = Convert.ToByte(inputHex.Substring(i * 2, 2), 16);
+
+            foreach (int chunk in new[] { int.MaxValue, 64, 65, 1 })
+                CheckHash(input, fields[2], chunk);
+            digests.Add(fields[0], fields[2]);
+        }
+        return digests;
+    }
+
+    static void CheckAbi(Dictionary<string, string> digests)
     {
         var context = new byte[ContextSize];
         var digest = new byte[DigestSize];
@@ -69,16 +94,15 @@ static class Sha256Tests
         Check(ProbeAbi(context, 3, digest) == 0, "Rejected Update ABI check failed");
         Check(ProbeAbi(context, 1, digest) == 0, "Buffered Update ABI check failed");
         Check(ProbeAbi(context, 2, digest) == 0, "Final ABI check failed");
-        Check(Hex(digest) == AbcDigest, "ABI probe hashed abc incorrectly");
+        Check(Hex(digest) == digests["abc"], "ABI probe hashed abc incorrectly");
 
         Check(ProbeAbi(context, 0, digest) == 0, "Reinitialization ABI check failed");
         Check(ProbeAbi(context, 4, digest) == 0, "Full-block Update ABI check failed");
         Check(ProbeAbi(context, 2, digest) == 0, "Full-block Final ABI check failed");
-        var input = Encoding.ASCII.GetBytes(new string('a', 64));
-        Check(Hex(digest) == Hex(reference.ComputeHash(input)), "ABI probe hashed a full block incorrectly");
+        Check(Hex(digest) == digests["full-block"], "ABI probe hashed a full block incorrectly");
     }
 
-    static void CheckArguments()
+    static void CheckArguments(string emptyDigest)
     {
         var context = new byte[ContextSize];
         var digest = new byte[DigestSize];
@@ -91,25 +115,25 @@ static class Sha256Tests
         Check(Sha256Update(context, new IntPtr(1), 1UL << 61) == 1, "Update accepted an oversized message");
         Check(Sha256Final(context, null) == 1, "Final accepted a null digest");
         Check(Sha256Final(context, digest) == 0, "Final failed after a rejected call");
-        Check(Hex(digest) == EmptyDigest, "A rejected call changed the hash");
+        Check(Hex(digest) == emptyDigest, "A rejected call changed the hash");
         Check(Sha256Update(context, IntPtr.Zero, 0) == 1, "Update accepted a finalized context");
         Check(Sha256Final(context, digest) == 1, "Final accepted a finalized context");
         Check(Sha256Init(context) == 0, "Init failed on a finalized context");
-        Check(Sha256Final(context, digest) == 0 && Hex(digest) == EmptyDigest, "Reinitialization failed");
+        Check(Sha256Final(context, digest) == 0 && Hex(digest) == emptyDigest, "Reinitialization failed");
     }
 
-    static int Main()
+    static int Main(string[] args)
     {
         try
         {
-            CheckArguments();
-            CheckHash(new byte[0], EmptyDigest, int.MaxValue);
-            CheckHash(Encoding.ASCII.GetBytes("abc"), AbcDigest, 2);
+            Check(args.Length == 1, "Pass the path to the shared SHA-256 vectors");
+            var digests = CheckVectors(args[0]);
+            CheckArguments(digests["empty"]);
+            CheckAbi(digests);
 
             var random = new Random(12);
             using (var reference = SHA256.Create())
             {
-                CheckAbi(reference);
                 for (int length = 0; length < 256; ++length)
                 {
                     var input = new byte[length];
@@ -131,7 +155,8 @@ static class Sha256Tests
                 }
             }
 
-            Console.WriteLine("Passed 1282 hash checks, argument checks, and the Windows x64 ABI checks.");
+            Console.WriteLine("Passed " + hashChecks +
+                " hash checks, argument checks, and the Windows x64 ABI checks.");
             return 0;
         }
         catch (Exception error)

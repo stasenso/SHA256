@@ -1,0 +1,8 @@
+{
+    global:
+        Sha256Init;
+        Sha256Update;
+        Sha256Final;
+    local:
+        *;
+};
