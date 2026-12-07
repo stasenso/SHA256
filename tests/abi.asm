@@ -1,8 +1,10 @@
-EXTERN Sha256:PROC
 EXTERN Sha256Init:PROC
+EXTERN Sha256Update:PROC
+EXTERN Sha256Final:PROC
 
 .const
-abc BYTE "abc"                   ; Короткий непустой вход задействует сжатие финального блока.
+abc BYTE "abc"                   ; Короткий вход проверяет сохранение хвоста без сжатия.
+fullBlock BYTE 64 DUP (61h)       ; Полный блок задействует ядро из Update.
 
 SaveRegister MACRO reg
     push reg
@@ -38,10 +40,11 @@ ENDM
 ; ProbeAbi — тестовая обёртка. Сохраняет регистры своего вызывающего кода,
 ; подставляет контрольные значения, вызывает проверяемую процедуру и сверяет
 ; значения сразу после возврата. Затем восстанавливает исходные регистры.
-; RCX — адрес буфера состояния. EDX: 0 — Sha256Init, 1 — хэш abc, 2 — вызов с NULL.
+; RCX — контекст, R8 — буфер дайджеста для Final. EDX выбирает режим:
+; 0 — Init, 1 — Update с abc, 2 — Final, 3 — Update с NULL, 4 — Update с полным блоком.
 ; EAX: 0 — проверка прошла, 1 — изменён GPR, 2 — изменён XMM, 3 — проблема с x87.
 ;
-; Стек после пролога: 0–31 — shadow space для вызова DLL, 32–39 — пятый аргумент,
+; Стек после пролога: 0–31 — shadow space для вызова DLL,
 ; 40–43 — слово управления x87 до и после вызова, 48–55 — результат инструкции x87,
 ; 64–223 — сохранённые XMM6–XMM15. Слоты XMM выровнены на 16 байт.
 ProbeAbi PROC FRAME
@@ -89,16 +92,25 @@ ProbeAbi PROC FRAME
 
     test edx,edx
     jz CheckInit
-    mov r9,rcx                   ; Для Sha256 указатель на состояние переносим из RCX в четвёртый аргумент.
-    lea rcx,abc                   ; В обычном режиме RCX указывает на три байта сообщения.
     cmp edx,2
-    jne CheckHash
-    xor ecx,ecx                  ; В режиме 2 передаём NULL при ненулевой длине, чтобы проверить ранний выход.
-CheckHash:
-    mov edx,3                    ; Полная длина сообщения.
-    mov r8d,3                    ; Длина единственного сегмента.
-    mov QWORD PTR [rsp+32],1      ; Слот пятого аргумента до CALL. Внутри Sha256 он будет по [rsp+40].
-    call Sha256
+    je CheckFinal
+    cmp edx,4
+    je CheckFullBlock
+    cmp edx,3
+    mov r8d,3                    ; Для двух оставшихся режимов длина фрагмента равна трём.
+    lea rdx,abc
+    jne CheckUpdate
+    xor edx,edx                  ; NULL при ненулевой длине проверяет ранний выход.
+    jmp CheckUpdate
+CheckFullBlock:
+    lea rdx,fullBlock
+    mov r8d,64
+CheckUpdate:
+    call Sha256Update
+    jmp CheckState
+CheckFinal:
+    mov rdx,r8                   ; Переносим адрес буфера дайджеста во второй аргумент Final.
+    call Sha256Final
     jmp CheckState
 CheckInit:
     call Sha256Init               ; Адрес состояния уже в RCX, других аргументов у процедуры нет.

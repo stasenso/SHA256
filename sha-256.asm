@@ -1,5 +1,7 @@
-EXTERN __imp_MessageBoxW:QWORD
-includelib includes\user32.lib
+CTX_TOTAL_BYTES EQU 32
+CTX_TAIL        EQU 40
+PHASE_SHIFT     EQU 61
+FINALIZED_BIT   EQU 63
 
 .const
 align 16                         ; Начальное состояние загружается двумя выровненными векторами.
@@ -22,9 +24,6 @@ roundConstants DWORD 0428a2f98h,071374491h,0b5c0fbcfh,0e9b5dba5h ; K[0..63] по
                DWORD 0391c0cb3h,04ed8aa4ah,05b9cca4fh,0682e6ff3h
                DWORD 0748f82eeh,078a5636fh,084c87814h,08cc70208h
                DWORD 090befffah,0a4506cebh,0bef9a3f7h,0c67178f2h
-
-appName  WORD 0044h,004ch,004ch,0020h,0053h,006bh,0065h,006ch,0065h,0074h,006fh,006eh,0000h
-helloMsg WORD 0412h,044bh,0437h,0432h,0430h,043dh,0430h,0020h,0444h,0443h,043dh,043ah,0446h,0438h,044fh,0020h,0054h,0065h,0073h,0074h,0048h,0065h,006ch,006ch,006fh,0000h
 
 ; Входной вектор содержит 16 байт сообщения в исходном порядке.
 ; Чтобы получить четыре числовых слова SHA-256, меняем порядок байтов внутри каждого DWORD.
@@ -167,90 +166,196 @@ Rounds4 MACRO words,first
     psrldq xmm4,4
     ShaRound (first+3)
 ENDM
+
+LoadHashState MACRO context
+    movq mm4,QWORD PTR [context]
+    movq mm5,QWORD PTR [context+8]
+    movq mm6,QWORD PTR [context+16]
+    movq mm7,QWORD PTR [context+24]
+ENDM
+
+LoadBlock MACRO address
+    movdqu xmm0,XMMWORD PTR [address]
+    movdqu xmm1,XMMWORD PTR [address+16]
+    movdqu xmm2,XMMWORD PTR [address+32]
+    movdqu xmm3,XMMWORD PTR [address+48]
+ENDM
+
+; Копируем от 1 до 63 байт из RDX в RCX. По длине в R8 выбираем загрузки
+; с начала и конца диапазона. Они могут перекрываться между собой, но целиком
+; лежат внутри буферов. Источник и назначение должны быть раздельными.
+CopyTail MACRO
+    LOCAL copy16,copy8,copy4,copy2,copy1,done
+    cmp r8d,32
+    jb copy16
+    movdqu xmm0,XMMWORD PTR [rdx]
+    movdqu xmm1,XMMWORD PTR [rdx+16]
+    movdqu xmm2,XMMWORD PTR [rdx+r8-32]
+    movdqu xmm3,XMMWORD PTR [rdx+r8-16]
+    movdqu XMMWORD PTR [rcx],xmm0
+    movdqu XMMWORD PTR [rcx+16],xmm1
+    movdqu XMMWORD PTR [rcx+r8-32],xmm2
+    movdqu XMMWORD PTR [rcx+r8-16],xmm3
+    jmp done
+copy16:
+    cmp r8d,16
+    jb copy8
+    movdqu xmm0,XMMWORD PTR [rdx]
+    movdqu xmm1,XMMWORD PTR [rdx+r8-16]
+    movdqu XMMWORD PTR [rcx],xmm0
+    movdqu XMMWORD PTR [rcx+r8-16],xmm1
+    jmp done
+copy8:
+    cmp r8d,8
+    jb copy4
+    mov rax,[rdx]
+    mov [rcx],rax
+    mov rax,[rdx+r8-8]
+    mov [rcx+r8-8],rax
+    jmp done
+copy4:
+    cmp r8d,4
+    jb copy2
+    mov eax,[rdx]
+    mov [rcx],eax
+    mov eax,[rdx+r8-4]
+    mov [rcx+r8-4],eax
+    jmp done
+copy2:
+    cmp r8d,2
+    jb copy1
+    mov ax,[rdx]
+    mov [rcx],ax
+    mov ax,[rdx+r8-2]
+    mov [rcx+r8-2],ax
+    jmp done
+copy1:
+    mov al,[rdx]
+    mov [rcx],al
+done:
+ENDM
+
 .code
 DllMain PROC
     mov eax,1                    ; Возвращаем TRUE загрузчику Windows.
     ret
 DllMain ENDP
 
-TestHello PROC
-    xor ecx,ecx                  ; HWND = NULL, окно без владельца.
-    lea rdx,helloMsg              ; Адрес текста в UTF-16.
-    lea r8,appName                ; Заголовок окна.
-    mov r9d,10h                  ; MB_ICONERROR, кнопка OK имеет флаг 0.
-    jmp QWORD PTR [__imp_MessageBoxW] ; Хвостовой вызов использует стек вызывающего кода и возвращается прямо в него.
-TestHello ENDP
-
-; RCX указывает на буфер из восьми DWORD в порядке байтов x86-64.
+; RCX указывает на контекст из 104 байт. EAX: 0 — успех, 1 — NULL.
 Sha256Init PROC
+    test rcx,rcx
+    jz InvalidInit
     movdqa xmm0,XMMWORD PTR [initialHash] ; Для констант гарантировано выравнивание на 16 байт.
     movdqa xmm1,XMMWORD PTR [initialHash+16]
     movdqu XMMWORD PTR [rcx],xmm0 ; Буфер вызывающего кода может быть невыровненным.
     movdqu XMMWORD PTR [rcx+16],xmm1
+    mov QWORD PTR [rcx+CTX_TOTAL_BYTES],0 ; Хвост пуст. Его байты читаются только после записи через Update.
     xor eax,eax
+    ret
+InvalidInit:
+    mov eax,1
     ret
 Sha256Init ENDP
 
-; RCX — вход. RDX — полная длина сообщения в байтах. R8 — длина этого сегмента.
-; R9 — буфер из восьми DWORD в порядке байтов x86-64. Нулевой буфер запускает
-; новое сообщение. Пятый аргумент равен 1 для последнего сегмента и 0 для остальных.
-; Промежуточный сегмент содержит целые блоки. Финальный может быть пустым.
-; EAX на выходе: 0 — успех, 1 — неверные аргументы.
+; RCX — контекст, RDX — выходной буфер на 32 байта. Финализация завершает
+; текущую операцию. Для повторного использования контекста нужен Sha256Init.
+Sha256Final PROC
+    test rcx,rcx
+    jz InvalidFinal
+    test rdx,rdx
+    jz InvalidFinal
+    mov rax,[rcx+CTX_TOTAL_BYTES]
+    mov r9,rax
+    shr r9,PHASE_SHIFT           ; У допустимой длины биты 61–63 нулевые. Бит 63 означает завершение.
+    jnz InvalidFinal
+
+    bts QWORD PTR [rcx+CTX_TOTAL_BYTES],FINALIZED_BIT ; Ставим отметку только после проверки аргументов.
+    mov r8d,eax
+    and r8d,63                   ; Учитываем только данные, оставшиеся после последнего полного блока.
+    movq mm1,r8
+    movq mm2,rdx
+    bts rax,PHASE_SHIFT          ; В MM3 остаётся исходная длина с добавленной фазой 1.
+    movq mm3,rax
+    LoadHashState rcx
+    lea rcx,[rcx+CTX_TAIL]
+    movq mm0,rcx
+    jmp HandleTail               ; Переход в общее ядро. Возврат идёт прямо вызывающей стороне.
+InvalidFinal:
+    mov eax,1
+    ret
+Sha256Final ENDP
+
+; RCX — контекст, RDX — фрагмент, R8 — длина фрагмента в байтах.
+; Сначала достраиваем хвост прошлого вызова. Затем передаём целые блоки
+; напрямую из входа, а остаток копируем в контекст.
 ;
-; MM0 хранит указатель входа, MM1 — остаток байтов сегмента, MM2 — адрес буфера.
-; MM3 хранит полную длину и фазу финализации в старших битах 61–62.
+; MM0 хранит указатель входа, MM1 — остаток байтов, MM2 — адрес контекста
+; в Update или выходного буфера в Final. MM3 хранит общую длину и фазу в битах 61–62.
 ; MM4–MM7 хранят восемь слов состояния между блоками, по два DWORD на регистр.
 ; XMM0–XMM3 держат 16 слов блока или расписания. XMM4–XMM5 — рабочие векторы.
 ; Сжатие использует только регистры, которые Windows x64 ABI разрешает менять.
-; Буфер состояния читается при входе и записывается один раз на выходе.
-; Padding собирается прямо в XMM0–XMM3.
+; Состояние читается перед первым блоком и записывается после последнего.
 align 16
-Sha256 PROC
-    mov r10,[rsp+40]             ; Пятый аргумент после адреса возврата и 32 байт shadow space.
-    test r9,r9                   ; Буфер состояния обязателен.
-    jz InvalidArguments
-    cmp r8,rdx                   ; Сегмент не может быть длиннее сообщения.
-    ja InvalidArguments
-    mov rax,rdx
-    shr rax,61                   ; У SHA-256 длина в битах меньше 2^64, значит длина в байтах меньше 2^61.
-    jnz InvalidArguments
-    cmp r10,1
-    ja InvalidArguments
-    test r8,r8
-    jz SetUpState                ; Для пустого сегмента адрес входа может быть NULL.
+Sha256Update PROC
     test rcx,rcx
-    jz InvalidArguments
-    test r10,r10
-    jnz SetUpState               ; Финальный сегмент может содержать неполный блок.
-    test r8b,63                  ; Младшие шесть бит равны нулю у длины, кратной 64.
-    jnz InvalidArguments
+    jz InvalidUpdate
+    mov r9,[rcx+CTX_TOTAL_BYTES]
+    mov rax,r9
+    shr rax,PHASE_SHIFT
+    jnz InvalidUpdate
+    test r8,r8
+    jz UpdateDone                ; Пустой фрагмент допустим даже при NULL в RDX.
+    test rdx,rdx
+    jz InvalidUpdate
+    mov r10,r9
+    add r10,r8
+    jc InvalidUpdate
+    mov rax,r10
+    shr rax,PHASE_SHIFT          ; Предельная длина SHA-256 меньше 2^64 бит, то есть 2^61 байт.
+    jnz InvalidUpdate
+    mov [rcx+CTX_TOTAL_BYTES],r10 ; Прибавляем длину фрагмента один раз за вызов.
 
-SetUpState:
-    shl r10,61                   ; Флаг последнего сегмента становится фазой 0 или 1 в MM3.
-    or rdx,r10                   ; Биты длины и фазы не пересекаются.
-    movq mm0,rcx
+    mov r11d,r9d
+    and r11d,63                  ; Длина старого хвоста выводится из счётчика предыдущего вызова.
+    jz NoOldTail
+    mov eax,64
+    sub eax,r11d                 ; Сколько новых байтов нужно, чтобы заполнить блок в контексте.
+    cmp r8,rax
+    jb BufferOnly
+
+    lea r9,[rdx+rax]
+    movq mm0,r9                  ; Новый вход начинается после байтов, дополняющих сохранённый хвост.
+    sub r8,rax
     movq mm1,r8
-    movq mm2,r9
-    movq mm3,rdx
+    movq mm2,rcx
+    movq mm3,r10
+    mov r8d,eax
+    lea rcx,[rcx+r11+CTX_TAIL]
+    CopyTail
+    movq rcx,mm2
+    LoadHashState rcx
+    LoadBlock rcx+CTX_TAIL        ; Единственный полный блок, собранный в контексте.
+    jmp CompressBlock
 
-    mov r8,[r9]                  ; Читаем восемь DWORD как четыре пары.
-    mov rax,[r9+8]
-    mov rdx,[r9+16]
-    mov rcx,[r9+24]
-    mov r9,r8                    ; Адрес выхода уже в MM2, поэтому R9 можно использовать для проверки.
-    or r9,rax
-    or r9,rdx
-    or r9,rcx
-    jnz SetChainingState         ; Полностью нулевой буфер узнаём по OR всех четырёх пар.
-    mov r8,QWORD PTR [initialHash] ; Подставляем начальное состояние для нового сообщения.
-    mov rax,QWORD PTR [initialHash+8]
-    mov rdx,QWORD PTR [initialHash+16]
-    mov rcx,QWORD PTR [initialHash+24]
-SetChainingState:
-    movq mm4,r8
-    movq mm5,rax
-    movq mm6,rdx
-    movq mm7,rcx
+NoOldTail:
+    cmp r8,64
+    jb BufferOnly
+    movq mm0,rdx
+    movq mm1,r8
+    movq mm2,rcx
+    movq mm3,r10                 ; Нули в фазе указывают, что это Update.
+    LoadHashState rcx
+    jmp NextBlock
+
+BufferOnly:
+    lea rcx,[rcx+r11+CTX_TAIL]    ; Целого блока пока нет. Дописываем вход после старого хвоста.
+    CopyTail
+UpdateDone:
+    xor eax,eax
+    ret
+InvalidUpdate:
+    mov eax,1
+    ret
 
 align 16
 NextBlock:
@@ -258,10 +363,7 @@ NextBlock:
     cmp r8,64
     jb HandleTail                ; Читаем векторами только при наличии всех 64 байт.
     movq rcx,mm0
-    movdqu xmm0,XMMWORD PTR [rcx]
-    movdqu xmm1,XMMWORD PTR [rcx+16]
-    movdqu xmm2,XMMWORD PTR [rcx+32]
-    movdqu xmm3,XMMWORD PTR [rcx+48]
+    LoadBlock rcx
     add rcx,64                   ; Сразу готовим указатель для следующего блока.
     sub r8,64                    ; MM0 и MM1 переживают раунды сжатия, RCX и R8 будут рабочими.
     movq mm0,rcx
@@ -307,13 +409,13 @@ CompressBlock:
     movq mm0,rax                 ; Восстанавливаем указатель. MM4–MM7 уже содержат вход следующего блока.
     jmp NextBlock                ; Переход на следующий блок после всех 64 развёрнутых раундов.
 
-HandleTail:
+HandleTail::
     movq rax,mm3
-    shr rax,61                   ; 0 — промежуточный вызов, 1 — нужен padding, 2 — нужен блок длины, 3 — готово.
+    shr rax,PHASE_SHIFT          ; 0 — промежуточный вызов, 1 — нужен padding, 2 — нужен блок длины, 3 — готово.
     test eax,eax
-    jz WriteState                ; Промежуточный вызов завершает обработку на границе блока.
+    jz WriteState
     cmp eax,2
-    ja WriteState
+    ja WriteDigest
 
     pxor xmm0,xmm0               ; Обнуляем будущий блок. PXOR сохраняет флаги последнего CMP.
     pxor xmm1,xmm1
@@ -326,10 +428,10 @@ HandleTail:
     jb PaddingPhase
     dec eax                      ; Следующей будет фаза 2: отдельный блок для длины.
 PaddingPhase:
-    shl rax,61                   ; Готовим новую фазу для записи поверх старой.
+    shl rax,PHASE_SHIFT          ; Готовим новую фазу для записи поверх старой.
     movq rdx,mm3
-    btr rdx,61                   ; Очищаем старую фазу, сохраняя исходную длину в младших битах.
-    btr rdx,62
+    btr rdx,PHASE_SHIFT          ; Очищаем старую фазу, сохраняя исходную длину в младших битах.
+    btr rdx,PHASE_SHIFT+1
     or rdx,rax
     movq mm3,rdx
     movq rcx,mm0
@@ -388,17 +490,17 @@ ThirdLane:
     movdqa xmm2,xmm4
 FinishPadding:
     movq rax,mm3
-    shr rax,61
+    shr rax,PHASE_SHIFT
     cmp eax,2
     je CompressBlock             ; Сжимаем первый блок padding. Длину запишем на следующем проходе.
     jmp InsertLength
 
 LengthBlock:
     mov eax,3                    ; После сжатия блока длины следующий проход запишет результат.
-    shl rax,61
+    shl rax,PHASE_SHIFT
     movq rdx,mm3
-    btr rdx,61
-    btr rdx,62
+    btr rdx,PHASE_SHIFT
+    btr rdx,PHASE_SHIFT+1
     or rdx,rax
     movq mm3,rdx
 InsertLength:
@@ -410,17 +512,35 @@ InsertLength:
     jmp CompressBlock
 
 WriteState:
-    movq r9,mm2
-    movq QWORD PTR [r9],mm4       ; Выгружаем пары DWORD в порядке байтов x86-64, младшим байтом вперёд.
-    movq QWORD PTR [r9+8],mm5
-    movq QWORD PTR [r9+16],mm6
-    movq QWORD PTR [r9+24],mm7
+    movq rcx,mm2
+    movq QWORD PTR [rcx],mm4      ; После всех полных блоков сохраняем рабочее состояние в контекст.
+    movq QWORD PTR [rcx+8],mm5
+    movq QWORD PTR [rcx+16],mm6
+    movq QWORD PTR [rcx+24],mm7
+    movq r8,mm1
+    test r8,r8
+    jz ReturnFromCompression
+    movq rdx,mm0
+    add rcx,CTX_TAIL
+    CopyTail                     ; Копируем только остаток после последнего полного блока.
+    jmp ReturnFromCompression
+
+WriteDigest:
+    movq2dq xmm0,mm4
+    movq2dq xmm1,mm5
+    punpcklqdq xmm0,xmm1         ; Собираем первые четыре слова хэша в XMM0.
+    movq2dq xmm1,mm6
+    movq2dq xmm2,mm7
+    punpcklqdq xmm1,xmm2         ; Остальные четыре слова в XMM1.
+    SwapWordBytes xmm0           ; Канонический SHA-256 хранит старший байт каждого слова первым.
+    SwapWordBytes xmm1
+    movq rcx,mm2
+    movdqu XMMWORD PTR [rcx],xmm0
+    movdqu XMMWORD PTR [rcx+16],xmm1
+
+ReturnFromCompression:
     emms                         ; MMX делит регистры с x87. Помечаем слоты x87 пустыми перед возвратом.
     xor eax,eax
     ret
-
-InvalidArguments:
-    mov eax,1                    ; Сюда попадаем до первого использования MMX и до записи в буфер.
-    ret
-Sha256 ENDP
+Sha256Update ENDP
 END
